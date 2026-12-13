@@ -4,3 +4,5 @@
 /data/terms.json
 .hugo_build.lock
 /node_modules/
+/.idea/
+/scripts/__pycache__/
