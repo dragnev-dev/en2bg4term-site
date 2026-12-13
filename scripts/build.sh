@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Full build: parse data -> Hugo build -> Pagefind index.
+# Full build: join dictionary and enrichment -> Hugo build -> Pagefind index.
 #   DICT_SRC=https://raw.githubusercontent.com/<org>/<repo>/master/README.md \
 #   EXAMPLES_SRC=https://raw.githubusercontent.com/<org>/<repo>/master/examples.md \
+#   ENRICHED_SRC=dataset/terms.jsonl \
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -11,7 +12,7 @@ python3 scripts/test_build_data.py
 # Temporary patch layer (scripts/patches.py); for missing POS markers
 [ -f scripts/test_patches.py ] && python3 scripts/test_patches.py
 
-echo "==> Parsing source markdown -> data/terms.json"
+echo "==> Joining source markdown with dataset/terms.jsonl -> data/terms.json"
 python3 scripts/build_data.py
 
 echo "==> Building site with Hugo"

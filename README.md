@@ -12,10 +12,8 @@ python3 scripts/test_build_data.py   # parser unit tests (also run by build.sh +
 
 `scripts/build.sh` runs three stages:
 
-1. **`scripts/build_data.py`** (Python stdlib) parses the source markdown into
-   `data/terms.json` — splits the dictionary tables into terms, derives unique URL slugs
-   (disambiguating collisions like `(to) access` / `(an) access`), and merges matching
-   usage examples from `examples.md`.
+1. **`scripts/build_data.py`** (Python stdlib) parses the source markdown and joins
+   each dictionary row with the enriched `dataset/terms.jsonl`.
 2. **`hugo --minify --cleanDestinationDir`** — the content adapter
    `content/terms/_content.gotmpl` emits one page per term from `data/terms.json`.
 3. **`npx pagefind --site public`** — builds the search index over the rendered term pages
@@ -27,7 +25,8 @@ Serve `./public` over HTTP (Pagefind needs HTTP, not `file://`).
 
 ## Data source
 
-The parser reads its inputs from `$DICT_SRC` / `$EXAMPLES_SRC`
+The build uses the checked-in `dataset/terms.jsonl` for enrichment. It reads the
+current source dictionary and examples from `$DICT_SRC` / `$EXAMPLES_SRC`.
 
 ```bash
 DICT_SRC=https://raw.githubusercontent.com/<org>/<repo>/master/README.md \

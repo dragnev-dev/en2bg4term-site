@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Parse README.md + examples.md into site/data/terms.json for Hugo.
+"""Join the source dictionary with local enrichment into data/terms.json for Hugo.
 Source files are read from $DICT_SRC / $EXAMPLES_SRC (local paths or URLs).
 Stdlib only.
 """
 
+from collections import defaultdict, deque
 import json
 import os
 import re
@@ -15,8 +16,9 @@ HERE = Path(__file__).resolve().parent
 SITE_DIR = HERE.parent
 REPO_ROOT = SITE_DIR.parent
 
-DICT_SRC = os.environ.get("DICT_SRC", str(REPO_ROOT / "README.md"))
-EXAMPLES_SRC = os.environ.get("EXAMPLES_SRC", str(REPO_ROOT / "examples.md"))
+DICT_SRC = os.environ.get("DICT_SRC", str(REPO_ROOT / "en2bg4term" / "readme.md"))
+EXAMPLES_SRC = os.environ.get("EXAMPLES_SRC", str(REPO_ROOT / "en2bg4term" / "examples.md"))
+ENRICHED_SRC = os.environ.get("ENRICHED_SRC", str(SITE_DIR / "dataset" / "terms.jsonl"))
 OUT = SITE_DIR / "data" / "terms.json"
 
 LINK_RE = re.compile(r"\[([^\]]*)\]\((?:[^()]|\([^()]*\))*\)")  # [label](url) -> label; url may nest one level of parens (e.g. Wikipedia)
@@ -26,8 +28,9 @@ POS_MARKER_RE = re.compile(r"^\(\s*(to|an|a|adj|adv)\b[^)]*\)", re.I)
 POS_BY_MARKER = {"to": "verb", "a": "noun", "an": "noun", "adj": "adj", "adv": "adv"}
 # Bulgarian display label per POS, and the order POS groups render on a page.
 POS_LABELS = {"noun": "Съществително име", "verb": "Глагол",
-              "adj": "Прилагателно име", "adv": "Наречие", "": ""}
-POS_ORDER = {"noun": 0, "verb": 1, "adj": 2, "adv": 3, "": 4}
+              "adj": "Прилагателно име", "adv": "Наречие",
+              "other": "Друго", "": ""}
+POS_ORDER = {"noun": 0, "verb": 1, "adj": 2, "adv": 3, "other": 4, "": 5}
 PAREN_RE = re.compile(r"\([^)]*\)")                     # parenthetical clarifiers
 SECTION_RE = re.compile(r"^###\s+(.+?)\s*$")            # dictionary letter header
 EX_SECTION_RE = re.compile(r"^##\s+(.+?)\s*$")          # examples letter header
@@ -49,6 +52,26 @@ def read_source(src: str) -> str:
         with urllib.request.urlopen(src, timeout=30) as resp:
             return resp.read().decode("utf-8")
     return Path(src).read_text(encoding="utf-8")
+
+
+def read_enrichment(src: str) -> list[dict]:
+    """Read JSONL, reporting malformed records with their source line."""
+    records = []
+    for line_no, line in enumerate(read_source(src).splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValidationError(f"{src}:{line_no}: invalid JSON: {exc}") from exc
+        if not isinstance(record, dict) or any(
+            not isinstance(record.get(field), str)
+            for field in ("word", "translation", "notes")
+        ):
+            raise ValidationError(
+                f"{src}:{line_no}: expected string word, translation, and notes")
+        records.append(record)
+    return records
 
 
 def strip_links(text: str) -> str:
@@ -172,6 +195,51 @@ def parse_dictionary(text: str, examples: dict):
     return terms, letters
 
 
+def source_key(row: dict) -> tuple[str, str, str]:
+    """The unmodified dictionary cells also stored in each enrichment record."""
+    return row["en_md"], row["bg_md"], row["comment_md"]
+
+
+def join_enrichment(rows: list[dict], records: list[dict]) -> tuple[int, int]:
+    """Keep source rows; attach one enriched record per matching source row.
+
+    Queues preserve multiplicity for the rare identical dictionary rows.
+    Unmatched enrichment is ignored so removed dictionary entries disappear.
+    """
+    by_key = defaultdict(deque)
+    for record in records:
+        key = record["word"], record["translation"], record["notes"]
+        by_key[key].append(record)
+
+    matched = 0
+    for row in rows:
+        candidates = by_key[source_key(row)]
+        if not candidates:
+            row["enrichment"] = {}
+            continue
+        record = candidates.popleft()
+        matched += 1
+        row["enrichment"] = {
+            key: record.get(key)
+            for key in ("id", "categories", "pos", "examples", "aka", "links", "neighbors")
+        }
+        enriched_pos = record.get("pos") or {}
+        if isinstance(enriched_pos, dict) and enriched_pos.get("pos") in POS_ORDER:
+            row["pos"] = enriched_pos["pos"]
+        enriched_examples = record.get("examples") or {}
+        if isinstance(enriched_examples, dict) and isinstance(enriched_examples.get("examples"), list):
+            row["examples"] = [
+                {"en": example["en"], "bg": [example["bg"]]}
+                for example in enriched_examples["examples"]
+                if isinstance(example, dict)
+                and isinstance(example.get("en"), str)
+                and isinstance(example.get("bg"), str)
+            ]
+
+    unmatched = sum(len(candidates) for candidates in by_key.values())
+    return matched, unmatched
+
+
 def collision_groups(terms: list) -> dict:
     """{base_slug: [term, ...]} for base slugs shared by more than one row."""
     groups: dict[str, list] = {}
@@ -182,8 +250,10 @@ def collision_groups(terms: list) -> dict:
 
 def _sense(row: dict) -> dict:
     """The per-row fields a single sense renders from."""
-    return {k: row[k] for k in
-            ("en_md", "bg_md", "bg_raw", "comment_md", "examples")}
+    sense = {k: row[k] for k in
+             ("en_md", "bg_md", "bg_raw", "comment_md", "examples")}
+    sense["enrichment"] = row.get("enrichment", {})
+    return sense
 
 
 def merge_terms(rows: list) -> list:
@@ -284,6 +354,7 @@ def main():
     ex_text = read_source(EXAMPLES_SRC)
     examples = parse_examples(ex_text)
     rows, letters = parse_dictionary(dict_text, examples)
+    source_example_keys = {join_key(r["en_md"]) for r in rows if r["examples"]}
 
     # TEMPORARY: fill the POS-annotation gap and drop real duplicates until the
     # source carries a marker on every same-word row. Strip by deleting
@@ -294,6 +365,10 @@ def main():
         patches = None
     if patches is not None:
         patches.apply(rows)
+
+    source_rows = len(rows)
+    matched_enrichment, unmatched_enrichment = join_enrichment(
+        rows, read_enrichment(ENRICHED_SRC))
 
     # POS must be complete on colliding rows *before* we merge them by POS.
     validate_collision_pos(rows)
@@ -308,8 +383,11 @@ def main():
     consolidated = sum(1 for t in terms if t["multi"])
     print(f"rows: {len(rows)}  pages: {len(terms)}  consolidated: {consolidated}  "
           f"letters: {len(letters)}  with-examples: {matched}")
+    print(f"enrichment matched: {matched_enrichment}  "
+          f"source-only: {source_rows - matched_enrichment}  "
+          f"enrichment-only: {unmatched_enrichment}")
     print(f"example keys: {len(examples)}  unmatched: "
-          f"{len(examples) - len({join_key(r['en_md']) for r in rows if r['examples']})}")
+          f"{len(examples.keys() - source_example_keys)}")
     print(f"wrote {OUT}")
 
 

@@ -7,6 +7,8 @@ Covers the parser's pure functions, catching code regressions
 """
 
 import unittest
+import tempfile
+from pathlib import Path
 
 import build_data as b
 
@@ -196,6 +198,50 @@ class TestParseDictionary(unittest.TestCase):
         self.assertEqual(cache["pos"], "")  # unmarked
 
 
+class TestEnrichmentJoin(unittest.TestCase):
+    def test_exact_three_field_key_and_source_membership(self):
+        rows, _ = b.parse_dictionary(DICT, {"cache": [{"en": "old", "bg": ["стар"]}]})
+        records = [
+            {"word": "[cache](https://x.io)", "translation": "кеш", "notes": "памет",
+             "id": "cache-id", "pos": {"pos": "noun"},
+             "examples": {"examples": [{"en": "new", "bg": "нов"}]}},
+            {"word": "(to) access", "translation": "друг превод", "notes": "",
+             "id": "stale"},
+        ]
+        self.assertEqual(b.join_enrichment(rows, records), (1, 1))
+        cache = next(row for row in rows if row["en_raw"] == "cache")
+        self.assertEqual(cache["enrichment"]["id"], "cache-id")
+        self.assertEqual(cache["examples"], [{"en": "new", "bg": ["нов"]}])
+        self.assertEqual(cache["pos"], "noun")
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0]["enrichment"], {})
+        self.assertEqual(rows[0]["pos"], "verb")
+
+    def test_duplicate_keys_pair_one_to_one(self):
+        rows = [{"en_md": "x", "bg_md": "у", "comment_md": ""} for _ in range(3)]
+        records = [
+            {"word": "x", "translation": "у", "notes": "", "id": "first"},
+            {"word": "x", "translation": "у", "notes": "", "id": "second"},
+        ]
+        self.assertEqual(b.join_enrichment(rows, records), (2, 0))
+        self.assertEqual([row["enrichment"].get("id") for row in rows],
+                         ["first", "second", None])
+
+    def test_unenriched_row_keeps_source_examples(self):
+        rows, _ = b.parse_dictionary(DICT, {"cache": [{"en": "old", "bg": ["стар"]}]})
+        self.assertEqual(b.join_enrichment(rows, []), (0, 0))
+        cache = next(row for row in rows if row["en_raw"] == "cache")
+        self.assertEqual(cache["examples"], [{"en": "old", "bg": ["стар"]}])
+        self.assertEqual(cache["enrichment"], {})
+
+    def test_malformed_jsonl_reports_line(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "terms.jsonl"
+            path.write_text('{"word":"a","translation":"б","notes":""}\n{oops}\n')
+            with self.assertRaisesRegex(b.ValidationError, r"terms.jsonl:2: invalid JSON"):
+                b.read_enrichment(str(path))
+
+
 # `map` collides (marked both ways); `boundary` is a lone unmarked row.
 POS_DICT_OK = """\
 ### M
@@ -301,7 +347,7 @@ class TestMergeTerms(unittest.TestCase):
     def test_sense_keeps_render_fields(self):
         sense = self._page("map")["groups"][0]["senses"][0]
         self.assertEqual(set(sense),
-                         {"en_md", "bg_md", "bg_raw", "comment_md", "examples"})
+                         {"en_md", "bg_md", "bg_raw", "comment_md", "examples", "enrichment"})
 
     def test_bg_raw_summary_joins_senses(self):
         # карта + речка(съпоставям) + речник, deduped and ordered.
